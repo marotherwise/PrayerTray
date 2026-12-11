@@ -4,8 +4,8 @@
 // @description Islamic prayer times on the taskbar, next to the clock.
 // @version 3.1.4
 // @author Omar Alhami (mar)
-// @github https://github.com/n0tmar
-// @homepage https://github.com/n0tmar/PrayerTray
+// @github https://github.com/marotherwise
+// @homepage https://github.com/marotherwise/PrayerTray
 // @include explorer.exe
 // @architecture x86-64
 // @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -lshlwapi -lshell32 -ladvapi32 -luser32 -lwinhttp -lwinmm -lversion -lcomctl32 -lgdi32 -ldwmapi
@@ -27,7 +27,7 @@ when an exact city is required.
 
 ## Source
 
-https://github.com/n0tmar/PrayerTray
+https://github.com/marotherwise/PrayerTray
 
 ## Support
 
@@ -164,7 +164,7 @@ constexpr double kClusterDistanceKm = 80.0;
 constexpr int kScheduleRefreshIntervalMs = 15 * 60 * 1000;
 constexpr int kRunFromWindowTimeoutMs = 3000;
 constexpr wchar_t kNotificationSoundUrl[] =
-    L"https://raw.githubusercontent.com/n0tmar/PrayerTray/main/windhawk/audio/allah-akbar.mp3";
+    L"https://raw.githubusercontent.com/marotherwise/PrayerTray/main/windhawk/audio/allah-akbar.mp3";
 constexpr size_t kNotificationSoundMinBytes = 4096;
 constexpr size_t kNotificationSoundMaxBytes = 1024 * 1024;
 
@@ -981,7 +981,7 @@ std::optional<std::string> HttpGetUtf8(const std::wstring& url,
         return std::nullopt;
     }
     WinHttpHandle session(WinHttpOpen(
-        L"PrayerTray/3.1.4 (+https://github.com/n0tmar/PrayerTray)",
+        L"PrayerTray/3.1.4 (+https://github.com/marotherwise/PrayerTray)",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
