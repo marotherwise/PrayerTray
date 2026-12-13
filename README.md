@@ -1,16 +1,17 @@
-﻿# PrayerTray
+<h1><img src="docs/assets/prayertray-logo.svg" width="44" height="44" alt=""> PrayerTray</h1>
+
+See your next prayer right next to the Windows clock. Click once for today's times.
+
+[Watch the 11-second demo](docs/assets/prayertray-showcase.mp4?raw=true)
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square)
 ![Windhawk](https://img.shields.io/badge/Windhawk-mod-5B5BD6?style=flat-square)
 
 <p align="center">
-  <img src="docs/assets/taskbar-time.png" width="330" alt="PrayerTray taskbar prayer time">
-  <img src="docs/assets/taskbar-countdown.png" width="330" alt="PrayerTray taskbar countdown">
+  <img src="docs/assets/taskbar-time.png" width="330" alt="PrayerTray showing the next prayer time">
+  <img src="docs/assets/taskbar-countdown.png" width="330" alt="PrayerTray showing the countdown to the next prayer">
 </p>
 
-One [Windhawk](https://windhawk.net/) mod that shows the next Islamic prayer
-beside the system clock, so you can keep track of prayer times while you work
-without opening another app.
 
 ## Install
 

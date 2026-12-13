@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">PrayerTray</title>
+  <rect width="64" height="64" rx="14" fill="#111211"/>
+  <g transform="translate(6 6)" fill="none" stroke="#d6b77c">
+    <path d="M26 4c6 8 17 11 17 23v18H9V27c0-12 11-15 17-23Z" stroke-width="1.7"/>
+    <path d="M26 17v11l6 4M4 45h44" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="26" cy="28" r="1.5" fill="#d6b77c" stroke="none"/>
+  </g>
+</svg>
