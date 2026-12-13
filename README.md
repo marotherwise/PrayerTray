@@ -1,4 +1,4 @@
-<h1><img src="docs/assets/prayertray-logo.svg" width="44" height="44" alt=""> PrayerTray</h1>
+<h1><img src="docs/assets/prayertray-logo.svg" width="38" height="38" align="middle" alt=""> &nbsp;PrayerTray</h1>
 
 See your next prayer right next to the Windows clock. Click once for today's times.
 
