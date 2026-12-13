@@ -2,7 +2,9 @@
 
 See your next prayer right next to the Windows clock. Click once for today's times.
 
-[Watch the 11-second demo](docs/assets/prayertray-showcase.mp4?raw=true)
+**11-second demo**
+
+https://github.com/user-attachments/assets/cc4d2fba-421f-4e01-893f-fee5d2a1f40e
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square)
 ![Windhawk](https://img.shields.io/badge/Windhawk-mod-5B5BD6?style=flat-square)
