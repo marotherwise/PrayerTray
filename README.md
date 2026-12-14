@@ -6,6 +6,10 @@ See your next prayer right next to the Windows clock. Click once for today's tim
 
 https://github.com/user-attachments/assets/cc4d2fba-421f-4e01-893f-fee5d2a1f40e
 
+<p align="center">
+  <a href="https://github.com/sponsors/marotherwise"><img src="docs/prayertray-sponsor.webp" width="730" alt="Sponsor PrayerTray on GitHub"></a>
+</p>
+
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square)
 ![Windhawk](https://img.shields.io/badge/Windhawk-mod-5B5BD6?style=flat-square)
 
