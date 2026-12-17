@@ -2,13 +2,13 @@
 // @id prayertray
 // @name PrayerTray
 // @description Islamic prayer times on the taskbar, next to the clock.
-// @version 3.1.4
+// @version 3.2.0
 // @author Omar Alhami (mar)
 // @github https://github.com/marotherwise
 // @homepage https://github.com/marotherwise/PrayerTray
 // @include explorer.exe
 // @architecture x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -lshlwapi -lshell32 -ladvapi32 -luser32 -lwinhttp -lwinmm -lversion -lcomctl32 -lgdi32 -ldwmapi
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -lshlwapi -lshell32 -ladvapi32 -luser32 -lwinhttp -lwinmm -lversion -lcomctl32 -lgdi32 -ldwmapi -lbcrypt
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -96,7 +96,7 @@ https://www.patreon.com/n0tmar
 #endif
 
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"3.1.4"
+#define WH_MOD_VERSION L"3.2.0"
 #endif
 
 #include <windhawk_utils.h>
@@ -131,6 +131,7 @@ https://www.patreon.com/n0tmar
 #include <mmsystem.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 
 #undef GetCurrentTime
 
@@ -163,8 +164,14 @@ constexpr int kLocationRefreshHours = 24;
 constexpr double kClusterDistanceKm = 80.0;
 constexpr int kScheduleRefreshIntervalMs = 15 * 60 * 1000;
 constexpr int kRunFromWindowTimeoutMs = 3000;
+// Pinned to the commit that added the clip, and checked against its SHA-256,
+// so later pushes to the repository can't change or break the sound. To ship
+// a new clip, update both values.
 constexpr wchar_t kNotificationSoundUrl[] =
-    L"https://raw.githubusercontent.com/marotherwise/PrayerTray/main/windhawk/audio/allah-akbar.mp3";
+    L"https://raw.githubusercontent.com/marotherwise/PrayerTray/"
+    L"3cd7e029fcf38827d5400827e3267c69877e1700/windhawk/audio/allah-akbar.mp3";
+constexpr char kNotificationSoundSha256[] =
+    "dd26129b94dd23308904665ebe2f7313bf4d33c80ffd51892f3a8c3e44bb69b9";
 constexpr size_t kNotificationSoundMinBytes = 4096;
 constexpr size_t kNotificationSoundMaxBytes = 1024 * 1024;
 
@@ -202,7 +209,11 @@ struct LocationInfo {
 
 struct PrayerEntry {
     PrayerName name = PrayerName::Fajr;
+    // Clock time on this PC (local timezone), used for display.
     SYSTEMTIME time{};
+    // Absolute time as Unix seconds. Zero for legacy schedules whose times
+    // were stored as PC-local clock times only.
+    ULONGLONG utcSeconds = 0;
     bool isNext = false;
     bool isCurrent = false;
 };
@@ -248,6 +259,7 @@ PrayerSchedule g_currentSchedule;
 PrayerSchedule g_nextSchedule;
 bool g_hasCurrentSchedule = false;
 bool g_hasNextSchedule = false;
+int g_scheduleMethod = 0;  // calculation method of the loaded schedules
 std::atomic<bool> g_unloading{false};
 std::atomic<bool> g_refreshRequested{false};
 std::atomic<bool> g_refreshRunning{false};
@@ -324,6 +336,29 @@ constexpr UINT WM_PT_SETTINGS_CHANGED = WM_APP + 3;
 constexpr UINT WM_PT_AFTER_INIT = WM_APP + 4;
 constexpr UINT WM_PT_PLAY_SOUND = WM_APP + 5;
 
+// Actions currently running on the taskbar thread via RunFromWindowThread.
+std::atomic<int> g_windowThreadActionsInFlight{0};
+// The fallback slot's parent when it sits in a StackPanel instead of the
+// tray grid, so cleanup can remove it.
+Controls::Panel g_slotParentPanel{nullptr};
+// Handler tokens of g_slotButton. They must be removed on the taskbar thread
+// before unload: the handlers' code lives in this module.
+struct SlotEventTokens {
+    winrt::event_token pointerEntered{};
+    winrt::event_token pointerExited{};
+    winrt::event_token click{};
+    winrt::event_token rightTapped{};
+    winrt::event_token pointerPressed{};
+    winrt::event_token pointerReleased{};
+};
+SlotEventTokens g_slotEventTokens;
+// g_observedElements is written from the IconView constructor hook and read
+// by the slot code; guard it in case those run on different threads.
+std::mutex g_observedElementsMutex;
+// Set when the tray may have been rebuilt, so the next tick re-checks the
+// slot even if the text did not change.
+std::atomic<bool> g_forceSlotApply{true};
+
 using WindowThreadAction = std::function<void()>;
 bool RunFromWindowThread(HWND hWnd, WindowThreadAction action,
                          DWORD timeoutMs = kRunFromWindowTimeoutMs);
@@ -399,7 +434,37 @@ ULONGLONG LocalNowUnixSeconds() {
 }
 
 ULONGLONG PrayerUnixSeconds(const PrayerEntry& prayer) {
+    if (prayer.utcSeconds) return prayer.utcSeconds;
     return SystemTimeToUnixSeconds(prayer.time);
+}
+
+constexpr ULONGLONG kUnixEpochFileTime = 116444736000000000ULL;
+
+// Unix seconds of 00:00 UTC on the given calendar date.
+std::optional<ULONGLONG> UtcMidnightUnixSeconds(int year, int month, int day) {
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(year);
+    st.wMonth = static_cast<WORD>(month);
+    st.wDay = static_cast<WORD>(day);
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&st, &ft)) return std::nullopt;
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    if (uli.QuadPart < kUnixEpochFileTime) return std::nullopt;
+    return (uli.QuadPart - kUnixEpochFileTime) / 10000000ULL;
+}
+
+// Converts Unix seconds to a clock time in this PC's timezone.
+bool UnixSecondsToLocalSystemTime(ULONGLONG unixSeconds, SYSTEMTIME& out) {
+    ULARGE_INTEGER uli{};
+    uli.QuadPart = unixSeconds * 10000000ULL + kUnixEpochFileTime;
+    FILETIME ft{};
+    ft.dwLowDateTime = uli.LowPart;
+    ft.dwHighDateTime = uli.HighPart;
+    SYSTEMTIME utc{};
+    if (!FileTimeToSystemTime(&ft, &utc)) return false;
+    return SystemTimeToTzSpecificLocalTime(nullptr, &utc, &out) != FALSE;
 }
 
 std::wstring Utf8ToWide(std::string_view value) {
@@ -981,7 +1046,7 @@ std::optional<std::string> HttpGetUtf8(const std::wstring& url,
         return std::nullopt;
     }
     WinHttpHandle session(WinHttpOpen(
-        L"PrayerTray/3.1.4 (+https://github.com/marotherwise/PrayerTray)",
+        L"PrayerTray/" WH_MOD_VERSION L" (+https://github.com/marotherwise/PrayerTray)",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) {
@@ -1019,6 +1084,7 @@ std::optional<std::string> HttpGetUtf8(const std::wstring& url,
     std::string body;
     DWORD available = 0;
     do {
+        if (StopRequested()) return std::nullopt;
         if (!WinHttpQueryDataAvailable(request, &available)) {
             return std::nullopt;
         }
@@ -1050,12 +1116,14 @@ std::optional<winrt::Windows::Data::Json::JsonObject> ParseJsonObject(
     }
 }
 
-std::optional<double> JsonGetDouble(std::string_view json, std::string_view key) {
-    auto object = ParseJsonObject(json);
-    if (!object) return std::nullopt;
+// Getters on an already-parsed object, so callers reading several fields
+// parse the document once.
+std::optional<double> JsonObjGetDouble(
+    const winrt::Windows::Data::Json::JsonObject& object, std::string_view key) {
     try {
         const auto name = Utf8ToWide(key);
-        auto value = object->GetNamedValue(name);
+        if (!object.HasKey(name)) return std::nullopt;
+        auto value = object.GetNamedValue(name);
         if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number)
             return value.GetNumber();
         if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::String) {
@@ -1067,16 +1135,43 @@ std::optional<double> JsonGetDouble(std::string_view json, std::string_view key)
     return std::nullopt;
 }
 
-std::wstring JsonGetStringW(std::string_view json, std::string_view key) {
-    auto object = ParseJsonObject(json);
-    if (!object) return L"";
+std::wstring JsonObjGetStringW(
+    const winrt::Windows::Data::Json::JsonObject& object, std::string_view key) {
     try {
-        auto value = object->GetNamedValue(Utf8ToWide(key));
+        const auto name = Utf8ToWide(key);
+        if (!object.HasKey(name)) return L"";
+        auto value = object.GetNamedValue(name);
         if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::String)
             return value.GetString().c_str();
     } catch (...) {
     }
     return L"";
+}
+
+std::optional<winrt::Windows::Data::Json::JsonObject> JsonObjGetObject(
+    const winrt::Windows::Data::Json::JsonObject& object, std::string_view key) {
+    try {
+        const auto name = Utf8ToWide(key);
+        if (!object.HasKey(name)) return std::nullopt;
+        // GetNamedObject, not JsonValue::GetObject: GetObject is a Win32 macro.
+        if (object.GetNamedValue(name).ValueType() ==
+            winrt::Windows::Data::Json::JsonValueType::Object)
+            return object.GetNamedObject(name);
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+std::optional<double> JsonGetDouble(std::string_view json, std::string_view key) {
+    auto object = ParseJsonObject(json);
+    if (!object) return std::nullopt;
+    return JsonObjGetDouble(*object, key);
+}
+
+std::wstring JsonGetStringW(std::string_view json, std::string_view key) {
+    auto object = ParseJsonObject(json);
+    if (!object) return L"";
+    return JsonObjGetStringW(*object, key);
 }
 
 std::optional<bool> JsonGetBool(std::string_view json, std::string_view key) {
@@ -1579,18 +1674,19 @@ std::optional<LocationInfo> LoadLastLocation() {
     }
     auto contents = ReadTextFile(path, 64 * 1024);
     if (!contents) return std::nullopt;
-    const std::string& json = *contents;
+    auto root = ParseJsonObject(*contents);
+    if (!root) return std::nullopt;
     LocationInfo loc;
-    loc.latitude = JsonGetDouble(json, "Latitude").value_or(0);
-    loc.longitude = JsonGetDouble(json, "Longitude").value_or(0);
-    loc.city = FixCityName(JsonGetStringW(json, "City"));
-    loc.region = JsonGetStringW(json, "Region");
-    loc.country = JsonGetStringW(json, "Country");
-    loc.timezone = JsonGetStringW(json, "Timezone");
-    loc.source = JsonGetStringW(json, "Source");
+    loc.latitude = JsonObjGetDouble(*root, "Latitude").value_or(0);
+    loc.longitude = JsonObjGetDouble(*root, "Longitude").value_or(0);
+    loc.city = FixCityName(JsonObjGetStringW(*root, "City"));
+    loc.region = JsonObjGetStringW(*root, "Region");
+    loc.country = JsonObjGetStringW(*root, "Country");
+    loc.timezone = JsonObjGetStringW(*root, "Timezone");
+    loc.source = JsonObjGetStringW(*root, "Source");
     if (loc.source.empty()) loc.source = L"last-known";
     loc.resolvedAtUtcMs = static_cast<ULONGLONG>(
-        JsonGetDouble(json, "ResolvedAtUtcMs").value_or(0));
+        JsonObjGetDouble(*root, "ResolvedAtUtcMs").value_or(0));
     if (loc.latitude == 0 && loc.longitude == 0 && loc.city.empty()) {
         return std::nullopt;
     }
@@ -1727,10 +1823,9 @@ bool ParseTimeOnly(const std::wstring& text, SYSTEMTIME& outDate, SYSTEMTIME& ou
     return true;
 }
 
-PrayerSchedule BuildScheduleFromTimingsJson(std::string_view timingsJson,
-                                            int year, int month, int day,
-                                            LocationInfo location,
-                                            const std::wstring& timezone) {
+PrayerSchedule BuildScheduleFromTimings(
+    const winrt::Windows::Data::Json::JsonObject& timings, int year, int month,
+    int day, LocationInfo location, const std::wstring& timezone) {
     PrayerSchedule schedule;
     schedule.year = year;
     schedule.month = month;
@@ -1747,7 +1842,7 @@ PrayerSchedule BuildScheduleFromTimingsJson(std::string_view timingsJson,
     for (int i = 0; i < static_cast<int>(PrayerName::Count); ++i) {
         auto name = static_cast<PrayerName>(i);
         std::string key = WideToUtf8(PrayerApiKey(name));
-        auto value = JsonGetStringW(timingsJson, key);
+        auto value = JsonObjGetStringW(timings, key);
         if (value.empty()) continue;
         PrayerEntry entry;
         entry.name = name;
@@ -1756,6 +1851,25 @@ PrayerSchedule BuildScheduleFromTimingsJson(std::string_view timingsJson,
         }
     }
     return schedule;
+}
+
+PrayerSchedule BuildScheduleFromTimingsJson(std::string_view timingsJson,
+                                            int year, int month, int day,
+                                            LocationInfo location,
+                                            const std::wstring& timezone) {
+    auto object = ParseJsonObject(timingsJson);
+    return BuildScheduleFromTimings(
+        object ? *object : winrt::Windows::Data::Json::JsonObject{}, year,
+        month, day, std::move(location), timezone);
+}
+
+bool IsUtcTimezoneName(const std::wstring& tz) {
+    for (const wchar_t* name : {L"UTC", L"Etc/UTC", L"GMT", L"Etc/GMT", L"UCT",
+                                L"Etc/UCT", L"Universal", L"Etc/Universal",
+                                L"Zulu", L"Etc/Zulu"}) {
+        if (_wcsicmp(tz.c_str(), name) == 0) return true;
+    }
+    return false;
 }
 
 bool IsCompleteSchedule(const PrayerSchedule& schedule) {
@@ -1769,6 +1883,87 @@ bool IsCompleteSchedule(const PrayerSchedule& schedule) {
             return false;
         }
         seen[index] = true;
+    }
+    return true;
+}
+
+// Places API clock times given in UTC on absolute instants, then converts
+// them to this PC's timezone. The API gives clock times only, and a prayer
+// can fall on the UTC day before or after the schedule's date. Dhuhr is
+// placed nearest to noon of the schedule's date on this PC's clock, so the
+// schedule holds the prayers of the PC's day even when the prayer location
+// is in another timezone; the other prayers follow Dhuhr in order.
+bool ResolveUtcPrayerTimes(PrayerSchedule& schedule) {
+    constexpr int kCount = static_cast<int>(PrayerName::Count);
+    constexpr long long kDay = 86400;
+    const auto midnight =
+        UtcMidnightUnixSeconds(schedule.year, schedule.month, schedule.day);
+    SYSTEMTIME localNoon{};
+    localNoon.wYear = static_cast<WORD>(schedule.year);
+    localNoon.wMonth = static_cast<WORD>(schedule.month);
+    localNoon.wDay = static_cast<WORD>(schedule.day);
+    localNoon.wHour = 12;
+    const ULONGLONG localNoonSeconds = SystemTimeToUnixSeconds(localNoon);
+    if (!midnight || !localNoonSeconds || !IsCompleteSchedule(schedule)) {
+        return false;
+    }
+    long long clock[kCount]{};
+    for (const auto& p : schedule.prayers) {
+        clock[static_cast<int>(p.name)] = p.time.wHour * 3600LL + p.time.wMinute * 60LL;
+    }
+    const long long base = static_cast<long long>(*midnight);
+    auto candidate = [&](int index, int dayOffset) {
+        return base + dayOffset * kDay + clock[index];
+    };
+
+    long long resolved[kCount]{};
+    const int dhuhr = static_cast<int>(PrayerName::Dhuhr);
+    const long long expectedNoon = static_cast<long long>(localNoonSeconds);
+    resolved[dhuhr] = candidate(dhuhr, -1);
+    for (int k = 0; k <= 1; ++k) {
+        const long long c = candidate(dhuhr, k);
+        if (std::llabs(c - expectedNoon) < std::llabs(resolved[dhuhr] - expectedNoon)) {
+            resolved[dhuhr] = c;
+        }
+    }
+
+    const int fajr = static_cast<int>(PrayerName::Fajr);
+    bool found = false;
+    for (int k = -2; k <= 1; ++k) {
+        const long long c = candidate(fajr, k);
+        if (c < resolved[dhuhr] && (!found || c > resolved[fajr])) {
+            resolved[fajr] = c;
+            found = true;
+        }
+    }
+    if (!found) return false;
+
+    long long previous = resolved[dhuhr];
+    for (int index = dhuhr + 1; index < kCount; ++index) {
+        found = false;
+        for (int k = -1; k <= 2; ++k) {
+            const long long c = candidate(index, k);
+            if (c > previous && (!found || c < resolved[index])) {
+                resolved[index] = c;
+                found = true;
+            }
+        }
+        if (!found) return false;
+        previous = resolved[index];
+    }
+    if (resolved[kCount - 1] - resolved[fajr] >= kDay || resolved[fajr] <= 0) {
+        return false;
+    }
+
+    for (auto& p : schedule.prayers) {
+        const auto seconds =
+            static_cast<ULONGLONG>(resolved[static_cast<int>(p.name)]);
+        SYSTEMTIME local{};
+        if (!UnixSecondsToLocalSystemTime(seconds, local)) return false;
+        p.utcSeconds = seconds;
+        p.time = local;
+        p.time.wSecond = 0;
+        p.time.wMilliseconds = 0;
     }
     return true;
 }
@@ -1793,16 +1988,13 @@ std::wstring BuildCachePath(int year, int month, int day, const LocationInfo& lo
 
 std::wstring BuildIslamicAppUrl(int year, int month, int day, const LocationInfo& loc,
                                 int method) {
-    SYSTEMTIME now = GetLocalNow();
-    std::wstring dateSegment;
-    if (year == now.wYear && month == now.wMonth && day == now.wDay) {
-        dateSegment = L"today";
-    } else {
-        wchar_t buf[16];
-        swprintf(buf, 16, L"%02d-%02d-%04d", day, month, year);
-        dateSegment = buf;
-    }
-    std::wstring url = L"https://api.islamic.app/v1/timings/" + dateSegment + L"?";
+    // Always send the explicit date: "today" would be resolved by the server,
+    // not by this PC's calendar. Times are requested in UTC and converted to
+    // the PC's timezone locally (see ResolveUtcPrayerTimes).
+    wchar_t dateSegment[16];
+    swprintf(dateSegment, 16, L"%02d-%02d-%04d", day, month, year);
+    std::wstring url =
+        L"https://api.islamic.app/v1/timings/" + std::wstring(dateSegment) + L"?";
     if (loc.source == L"manual-city") {
         auto cc = GetCountryCode(loc.country);
         url += L"city=" + UrlEncode(loc.city) + L"&country=" + cc + L"&method=" +
@@ -1811,10 +2003,8 @@ std::wstring BuildIslamicAppUrl(int year, int month, int day, const LocationInfo
         url += L"latitude=" + std::to_wstring(loc.latitude) + L"&longitude=" +
                std::to_wstring(loc.longitude) + L"&method=" +
                std::to_wstring(method);
-        if (!loc.timezone.empty()) {
-            url += L"&timezone=" + UrlEncode(loc.timezone);
-        }
     }
+    url += L"&timezone=UTC";
     return url;
 }
 
@@ -1832,43 +2022,58 @@ std::wstring BuildAladhanUrl(int year, int month, int day, const LocationInfo& l
               L"?latitude=" + std::to_wstring(loc.latitude) + L"&longitude=" +
               std::to_wstring(loc.longitude) + L"&method=" +
               std::to_wstring(method);
-        if (!loc.timezone.empty()) {
-            url += L"&timezonestring=" + UrlEncode(loc.timezone);
-        }
     }
+    url += L"&timezonestring=UTC";
     return url;
 }
 
 PrayerSchedule FetchScheduleFromApi(int year, int month, int day,
                                     LocationInfo loc, int method) {
-    auto parseResponse = [&](const std::string& body) -> PrayerSchedule {
-        auto data = JsonFindObject(body, "data");
+    // allowLocalTimes: accept times that are not in UTC and read them as PC
+    // local clock times (the pre-3.2 behavior). Only the last API tried may
+    // fall back to this, because it is wrong when the prayer location and
+    // the PC are in different timezones.
+    auto parseResponse = [&](const std::string& body,
+                             bool allowLocalTimes) -> PrayerSchedule {
+        auto root = ParseJsonObject(body);
+        if (!root) throw std::runtime_error("invalid JSON");
+        auto data = JsonObjGetObject(*root, "data");
         if (!data) throw std::runtime_error("no data");
-        auto timings = JsonFindObject(*data, "timings");
+        auto timings = JsonObjGetObject(*data, "timings");
         if (!timings) throw std::runtime_error("no timings");
-        std::wstring tz = loc.timezone;
-        if (auto meta = JsonFindObject(*data, "meta")) {
-            auto tzVal = JsonGetStringW(*meta, "timezone");
-            if (!tzVal.empty()) tz = tzVal;
+        std::wstring responseTz;
+        if (auto meta = JsonObjGetObject(*data, "meta")) {
+            responseTz = JsonObjGetStringW(*meta, "timezone");
         }
         auto schedule =
-            BuildScheduleFromTimingsJson(*timings, year, month, day, loc, tz);
+            BuildScheduleFromTimings(*timings, year, month, day, loc, loc.timezone);
         if (!IsCompleteSchedule(schedule)) {
             throw std::runtime_error("incomplete prayer timings");
         }
+        if (IsUtcTimezoneName(responseTz)) {
+            if (!ResolveUtcPrayerTimes(schedule)) {
+                throw std::runtime_error("could not place UTC prayer times");
+            }
+            return schedule;
+        }
+        if (!allowLocalTimes) {
+            throw std::runtime_error("API did not return UTC times");
+        }
+        Wh_Log(L"Prayer API returned %s times; reading them as PC local time",
+               responseTz.c_str());
         return schedule;
     };
     try {
         auto url = BuildIslamicAppUrl(year, month, day, loc, method);
         auto body = HttpGetUtf8(url);
         if (!body) throw std::runtime_error("islamic.app failed");
-        return parseResponse(*body);
+        return parseResponse(*body, false);
     } catch (...) {
         Wh_Log(L"Primary prayer API failed; trying Aladhan");
         auto url = BuildAladhanUrl(year, month, day, loc, method);
         auto body = HttpGetUtf8(url);
         if (!body) throw std::runtime_error("aladhan failed");
-        return parseResponse(*body);
+        return parseResponse(*body, true);
     }
 }
 
@@ -1893,8 +2098,10 @@ std::optional<PrayerSchedule> LoadCache(int year, int month, int day,
     auto contents = ReadTextFile(path, 256 * 1024);
     if (!contents) return std::nullopt;
     const std::string& json = *contents;
+    auto root = ParseJsonObject(json);
+    if (!root) return std::nullopt;
     PrayerSchedule schedule;
-    auto dateStr = JsonGetStringW(json, "Date");
+    auto dateStr = JsonObjGetStringW(*root, "Date");
     if (!dateStr.empty()) {
         if (dateStr.size() < 10 || dateStr[4] != L'-' ||
             dateStr[7] != L'-') {
@@ -1910,23 +2117,52 @@ std::optional<PrayerSchedule> LoadCache(int year, int month, int day,
     }
     schedule.location = loc;
     schedule.fetchedAtUtcMs = static_cast<ULONGLONG>(
-        JsonGetDouble(json, "FetchedAtUtcMs").value_or(0));
+        JsonObjGetDouble(*root, "FetchedAtUtcMs").value_or(0));
     if (!schedule.fetchedAtUtcMs) {
         // Old cache format: force a refresh instead of pretending it is new.
         schedule.fetchedAtUtcMs = 1;
     }
-    if (auto locObj = JsonFindObject(json, "Location")) {
-        schedule.location.city = JsonGetStringW(*locObj, "City");
-        schedule.location.country = JsonGetStringW(*locObj, "Country");
-        schedule.location.timezone = JsonGetStringW(*locObj, "Timezone");
-        schedule.location.latitude = JsonGetDouble(*locObj, "Latitude").value_or(loc.latitude);
-        schedule.location.longitude = JsonGetDouble(*locObj, "Longitude").value_or(loc.longitude);
+    if (auto locObj = JsonObjGetObject(*root, "Location")) {
+        schedule.location.city = JsonObjGetStringW(*locObj, "City");
+        schedule.location.country = JsonObjGetStringW(*locObj, "Country");
+        schedule.location.timezone = JsonObjGetStringW(*locObj, "Timezone");
+        schedule.location.latitude =
+            JsonObjGetDouble(*locObj, "Latitude").value_or(loc.latitude);
+        schedule.location.longitude =
+            JsonObjGetDouble(*locObj, "Longitude").value_or(loc.longitude);
     }
-    auto timings = JsonFindObject(json, "timings");
-    if (timings) {
-        auto parsed = BuildScheduleFromTimingsJson(*timings, year, month, day,
-                                                   schedule.location,
-                                                   schedule.location.timezone);
+    // Current format: absolute times, converted to the PC's timezone on load
+    // so the cache stays right if the PC's timezone changes.
+    if (auto utcTimings = JsonObjGetObject(*root, "TimingsUtc")) {
+        PrayerSchedule parsed = schedule;
+        parsed.year = year;
+        parsed.month = month;
+        parsed.day = day;
+        parsed.prayers.clear();
+        for (int i = 0; i < static_cast<int>(PrayerName::Count); ++i) {
+            auto name = static_cast<PrayerName>(i);
+            auto seconds = JsonObjGetDouble(*utcTimings, WideToUtf8(PrayerApiKey(name)));
+            if (!seconds || *seconds <= 0) return std::nullopt;
+            PrayerEntry entry;
+            entry.name = name;
+            entry.utcSeconds = static_cast<ULONGLONG>(*seconds);
+            if (!UnixSecondsToLocalSystemTime(entry.utcSeconds, entry.time)) {
+                return std::nullopt;
+            }
+            entry.time.wSecond = 0;
+            entry.time.wMilliseconds = 0;
+            parsed.prayers.push_back(entry);
+        }
+        if (!IsCompleteSchedule(parsed)) return std::nullopt;
+        return parsed;
+    }
+    // Older formats hold PC-local clock times only. Mark them stale so they
+    // are replaced, but keep them usable offline.
+    schedule.fetchedAtUtcMs = 1;
+    if (auto timings = JsonObjGetObject(*root, "timings")) {
+        auto parsed = BuildScheduleFromTimings(*timings, year, month, day,
+                                               schedule.location,
+                                               schedule.location.timezone);
         if (!IsCompleteSchedule(parsed)) {
             return std::nullopt;
         }
@@ -2004,7 +2240,24 @@ void SaveCache(const PrayerSchedule& schedule, int method,
     out << "    \"City\": \"" << WideToUtf8(JsonEscape(schedule.location.city)) << "\",\n";
     out << "    \"Country\": \"" << WideToUtf8(JsonEscape(schedule.location.country)) << "\",\n";
     out << "    \"Timezone\": \"" << WideToUtf8(JsonEscape(schedule.location.timezone)) << "\"\n";
-    out << "  },\n  \"timings\": {\n";
+    out << "  },\n";
+    // Unix seconds per prayer; written only when every time is absolute.
+    const bool allUtc = std::all_of(
+        schedule.prayers.begin(), schedule.prayers.end(),
+        [](const PrayerEntry& p) { return p.utcSeconds != 0; });
+    if (allUtc) {
+        out << "  \"TimingsUtc\": {\n";
+        for (size_t i = 0; i < schedule.prayers.size(); ++i) {
+            const auto& p = schedule.prayers[i];
+            out << "    \"" << WideToUtf8(PrayerApiKey(p.name))
+                << "\": " << p.utcSeconds;
+            if (i + 1 < schedule.prayers.size()) out << ",";
+            out << "\n";
+        }
+        out << "  },\n";
+    }
+    // PC-local clock times, kept for older PrayerTray versions.
+    out << "  \"timings\": {\n";
     for (size_t i = 0; i < schedule.prayers.size(); ++i) {
         const auto& p = schedule.prayers[i];
         char timeBuf[16];
@@ -2017,6 +2270,56 @@ void SaveCache(const PrayerSchedule& schedule, int method,
     if (!WriteTextFileAtomically(path, out.str())) {
         Wh_Log(L"Failed to save prayer cache");
     }
+}
+
+void AddDays(SYSTEMTIME& st, int days);
+
+// Deletes cache files for dates before yesterday, and temp files left by an
+// interrupted write. Cache names start with the date: YYYY-MM-DD_...json.
+void PruneOldCacheFiles(const SYSTEMTIME& today) {
+    const auto folder = GetCacheFolder();
+    if (folder.empty()) return;
+    SYSTEMTIME yesterday = today;
+    AddDays(yesterday, -1);
+    const int keepFromKey = DateKey(yesterday);
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((folder + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    int removed = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring name = fd.cFileName;
+        if (name.size() < 11 || name[4] != L'-' || name[7] != L'-' ||
+            name[10] != L'_') {
+            continue;
+        }
+        const bool isTemp = name.find(L".json.tmp.") != std::wstring::npos;
+        if (!isTemp && (name.size() < 5 || name.substr(name.size() - 5) != L".json")) {
+            continue;
+        }
+        const int key = _wtoi(name.substr(0, 4).c_str()) * 10000 +
+                        _wtoi(name.substr(5, 2).c_str()) * 100 +
+                        _wtoi(name.substr(8, 2).c_str());
+        if (key >= keepFromKey && !isTemp) continue;
+        if (isTemp) {
+            // Only remove temp files older than an hour; a write may be live.
+            ULARGE_INTEGER written{};
+            written.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            written.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            FILETIME nowFt{};
+            GetSystemTimeAsFileTime(&nowFt);
+            ULARGE_INTEGER now{};
+            now.LowPart = nowFt.dwLowDateTime;
+            now.HighPart = nowFt.dwHighDateTime;
+            if (now.QuadPart < written.QuadPart ||
+                now.QuadPart - written.QuadPart < 3600ULL * 10000000ULL) {
+                continue;
+            }
+        }
+        if (DeleteFileW((folder + L"\\" + name).c_str())) ++removed;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    if (removed) Wh_Log(L"Removed %d old cache files", removed);
 }
 
 PrayerSchedule GetScheduleForDate(int year, int month, int day,
@@ -2097,15 +2400,17 @@ std::vector<PrayerEntry> GetTodayEntriesWithStatus() {
     }
     NextPrayerInfo nextInfo{};
     bool hasNext = false;
+    ULONGLONG nextSec = 0;
     auto considerNext = [&](const PrayerSchedule& sched) {
         for (const auto& p : sched.prayers) {
             ULONGLONG t = PrayerUnixSeconds(p);
             if (!t) continue;
             if (t >= nowSec) {
-                if (!hasNext || t < SystemTimeToUnixSeconds(nextInfo.time)) {
+                if (!hasNext || t < nextSec) {
                     nextInfo.name = p.name;
                     nextInfo.time = p.time;
                     nextInfo.secondsUntil = t - nowSec;
+                    nextSec = t;
                     hasNext = true;
                 }
             }
@@ -2182,18 +2487,43 @@ std::wstring GetNotificationSoundPath() {
     return base.empty() ? L"" : base + L"\\audio\\allah-akbar.mp3";
 }
 
-bool LooksLikeMp3(std::string_view data) {
+std::optional<std::string> Sha256Hex(std::string_view data) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM,
+                                                    nullptr, 0))) {
+        return std::nullopt;
+    }
+    unsigned char digest[32]{};
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
+    if (ok) {
+        ok = data.size() <= MAXULONG &&
+             BCRYPT_SUCCESS(BCryptHashData(
+                 hash,
+                 reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                 static_cast<ULONG>(data.size()), 0)) &&
+             BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0));
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) return std::nullopt;
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(64);
+    for (unsigned char b : digest) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0F]);
+    }
+    return hex;
+}
+
+bool IsExpectedNotificationSound(std::string_view data) {
     if (data.size() < kNotificationSoundMinBytes ||
         data.size() > kNotificationSoundMaxBytes) {
         return false;
     }
-    if (data.size() >= 3 && data[0] == 'I' && data[1] == 'D' &&
-        data[2] == '3') {
-        return true;
-    }
-    const auto b0 = static_cast<unsigned char>(data[0]);
-    const auto b1 = static_cast<unsigned char>(data[1]);
-    return b0 == 0xFF && (b1 & 0xE0) == 0xE0;
+    const auto hash = Sha256Hex(data);
+    return hash && *hash == kNotificationSoundSha256;
 }
 
 bool EnsureNotificationSoundFile() {
@@ -2214,13 +2544,13 @@ bool EnsureNotificationSoundFile() {
             size.QuadPart <= kNotificationSoundMaxBytes) {
             auto existing =
                 ReadTextFile(path, kNotificationSoundMaxBytes);
-            if (existing && LooksLikeMp3(*existing)) return true;
+            if (existing && IsExpectedNotificationSound(*existing)) return true;
         }
     }
 
     const auto body =
         HttpGetUtf8(kNotificationSoundUrl, kNotificationSoundMaxBytes);
-    if (!body || !LooksLikeMp3(*body)) {
+    if (!body || !IsExpectedNotificationSound(*body)) {
         Wh_Log(L"Notification sound download failed");
         return false;
     }
@@ -2366,6 +2696,7 @@ bool BootstrapFromCache() {
     {
         std::lock_guard lock(g_scheduleMutex);
         g_location = loc;
+        g_scheduleMethod = method;
         g_currentSchedule = *today;
         g_hasCurrentSchedule = true;
         if (nextDay && !nextDay->prayers.empty()) {
@@ -2420,14 +2751,33 @@ bool RefreshSchedulesOnce(bool fullLocation) {
         }
         {
             std::lock_guard lock(g_scheduleMutex);
+            // If tomorrow could not be fetched, keep the copy already loaded
+            // for that same date and place. Dropping it would leave no next
+            // prayer after Isha until midnight.
+            const bool keepOldNext =
+                nextDay.prayers.empty() && g_hasNextSchedule &&
+                SameDate(tomorrow, g_nextSchedule.year, g_nextSchedule.month,
+                         g_nextSchedule.day) &&
+                g_location.latitude == loc.latitude &&
+                g_location.longitude == loc.longitude &&
+                g_location.city == loc.city && g_scheduleMethod == method;
             g_location = loc;
+            g_scheduleMethod = method;
             g_currentSchedule = today;
             g_hasCurrentSchedule = !today.prayers.empty();
-            g_nextSchedule = nextDay;
-            g_hasNextSchedule = !nextDay.prayers.empty();
+            if (!keepOldNext) {
+                g_nextSchedule = nextDay;
+                g_hasNextSchedule = !nextDay.prayers.empty();
+            }
         }
         g_lastRefreshFailed = !g_hasCurrentSchedule;
         success = g_hasCurrentSchedule;
+        // Runs on the refresh thread only, once per day.
+        static int lastPruneDateKey = 0;
+        if (success && lastPruneDateKey != DateKey(now)) {
+            lastPruneDateKey = DateKey(now);
+            PruneOldCacheFiles(now);
+        }
     } catch (const std::exception& ex) {
         Wh_Log(L"Refresh failed: %S", ex.what());
         g_lastRefreshFailed = true;
@@ -3083,6 +3433,14 @@ void EnsureWin10Overlay() {
     }
     HWND shell = FindCurrentProcessTaskbarWnd();
     if (!shell) return;
+    // The taskbar can be recreated (display or DPI changes). Its child
+    // windows go with it, so drop a dead handle or one under an old taskbar.
+    if (g_win10OverlayHwnd &&
+        (!IsWindow(g_win10OverlayHwnd) || GetParent(g_win10OverlayHwnd) != shell)) {
+        if (IsWindow(g_win10OverlayHwnd)) DestroyWindow(g_win10OverlayHwnd);
+        g_win10OverlayHwnd = nullptr;
+        g_hasOverlayPlacement = false;
+    }
     if (!g_win10OverlayHwnd) {
         g_win10OverlayHwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW, kOverlayClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 60,
@@ -3099,6 +3457,10 @@ void RepositionWin10Overlay() {
     if (!g_win10OverlayHwnd) return;
     HWND shell = FindCurrentProcessTaskbarWnd();
     if (!shell) return;
+    if (!IsWindow(g_win10OverlayHwnd) || GetParent(g_win10OverlayHwnd) != shell) {
+        EnsureWin10Overlay();  // recreates it under the current taskbar
+        return;
+    }
     const int w = 60, h = 40, gap = 4;
     int cx = 0, cy = 0;
     HWND trayNotify = FindWindowExW(shell, nullptr, L"TrayNotifyWnd", nullptr);
@@ -3140,7 +3502,7 @@ void RepositionWin10Overlay() {
 
 void DestroyWin10Overlay() {
     if (g_win10OverlayHwnd) {
-        DestroyWindow(g_win10OverlayHwnd);
+        if (IsWindow(g_win10OverlayHwnd)) DestroyWindow(g_win10OverlayHwnd);
         g_win10OverlayHwnd = nullptr;
     }
     g_hasOverlayPlacement = false;
@@ -3254,6 +3616,8 @@ FrameworkElement ResolveMainStack(FrameworkElement root) {
     return FindChildByName(root, L"MainStack");
 }
 
+void ResetSlotState();
+
 bool IsSlotRootAlive() {
     if (!g_slotInjected) return false;
     try {
@@ -3263,13 +3627,8 @@ bool IsSlotRootAlive() {
         }
         if (!g_slotRoot.XamlRoot() ||
             !Media::VisualTreeHelper::GetParent(g_slotRoot)) {
-            g_slotRoot = nullptr;
-            g_slotButton = nullptr;
-            g_topTextBlock = nullptr;
-            g_bottomTextBlock = nullptr;
-            g_slotParentGrid = nullptr;
-            g_slotInjected = false;
-            g_hasAppliedContent = false;
+            // Orphaned by a tray rebuild: drop it, handlers included.
+            ResetSlotState();
             return false;
         }
         return true;
@@ -3345,56 +3704,105 @@ void ApplyWin11SlotContent(const DisplayContent& content) {
     g_lastAppliedColor = content.color;
 }
 
+// Removes this module's handlers from the slot button. Runs on the taskbar
+// thread. Without it, XAML would keep delegates whose code is in this module
+// after unload, and the next hover or click on a leftover button would crash
+// Explorer.
+void DetachSlotInteractions() {
+    auto button = g_slotButton;
+    g_slotButton = nullptr;
+    const SlotEventTokens tokens = g_slotEventTokens;
+    g_slotEventTokens = {};
+    if (!button) return;
+    try {
+        button.PointerEntered(tokens.pointerEntered);
+        button.PointerExited(tokens.pointerExited);
+        button.Click(tokens.click);
+        button.RightTapped(tokens.rightTapped);
+        button.PointerPressed(tokens.pointerPressed);
+        button.PointerReleased(tokens.pointerReleased);
+    } catch (...) {
+    }
+}
+
+// Forgets the injected slot. Runs on the taskbar thread.
+void ResetSlotState() {
+    DetachSlotInteractions();
+    g_slotRoot = nullptr;
+    g_topTextBlock = nullptr;
+    g_bottomTextBlock = nullptr;
+    g_slotParentGrid = nullptr;
+    g_slotParentPanel = nullptr;
+    g_slotInjected = false;
+    g_hasAppliedContent = false;
+}
+
 void AttachSlotInteractions(FrameworkElement slotRoot) {
     auto button = slotRoot.try_as<Controls::Button>();
     if (!button) return;
     if (auto existing = g_slotButton) {
         if (winrt::get_abi(existing) == winrt::get_abi(button)) return;
     }
+    DetachSlotInteractions();
     g_slotButton = button;
     ResetSlotButtonVisualState();
-    button.PointerEntered([](auto&, Input::PointerRoutedEventArgs const&) {
-        g_slotPointerOver = true;
-        ApplySlotButtonVisualState();
-    });
-    button.PointerExited([](auto&, Input::PointerRoutedEventArgs const&) {
-        g_slotPointerOver = false;
-        g_slotPointerPressed = false;
-        g_slotRightPressed = false;
-        ApplySlotButtonVisualState();
-    });
-    button.Click([](auto&, RoutedEventArgs const&) { DispatchCommand(kCmdShowFlyout); });
-    button.RightTapped([](auto&, Input::RightTappedRoutedEventArgs const& args) {
-        g_slotRightPressed = false;
-        DispatchCommand(kCmdShowMenu);
-        args.Handled(true);
-    });
-    button.PointerPressed([](winrt::Windows::Foundation::IInspectable const& sender,
-                             Input::PointerRoutedEventArgs const& args) {
-        auto element = sender.try_as<UIElement>();
-        if (!element) return;
-        auto props = args.GetCurrentPoint(element).Properties();
-        if (props.IsLeftButtonPressed()) {
+    SlotEventTokens tokens;
+    tokens.pointerEntered =
+        button.PointerEntered([](auto&, Input::PointerRoutedEventArgs const&) {
+            if (g_unloading.load()) return;
             g_slotPointerOver = true;
-            g_slotPointerPressed = true;
             ApplySlotButtonVisualState();
-        }
-        // Do not mark right-button as Handled here — that suppresses RightTapped.
-        if (props.IsRightButtonPressed()) {
-            g_slotPointerOver = true;
-            g_slotRightPressed = true;
+        });
+    tokens.pointerExited =
+        button.PointerExited([](auto&, Input::PointerRoutedEventArgs const&) {
+            if (g_unloading.load()) return;
+            g_slotPointerOver = false;
+            g_slotPointerPressed = false;
+            g_slotRightPressed = false;
             ApplySlotButtonVisualState();
-        }
+        });
+    tokens.click = button.Click([](auto&, RoutedEventArgs const&) {
+        if (g_unloading.load()) return;
+        DispatchCommand(kCmdShowFlyout);
     });
-    button.PointerReleased([](auto&, Input::PointerRoutedEventArgs const& args) {
-        g_slotPointerPressed = false;
-        ApplySlotButtonVisualState();
-        // Fallback if RightTapped is eaten by the tray host.
-        if (g_slotRightPressed.exchange(false)) {
+    tokens.rightTapped = button.RightTapped(
+        [](auto&, Input::RightTappedRoutedEventArgs const& args) {
+            if (g_unloading.load()) return;
+            g_slotRightPressed = false;
             DispatchCommand(kCmdShowMenu);
             args.Handled(true);
-        }
-    });
+        });
+    tokens.pointerPressed = button.PointerPressed(
+        [](winrt::Windows::Foundation::IInspectable const& sender,
+           Input::PointerRoutedEventArgs const& args) {
+            if (g_unloading.load()) return;
+            auto element = sender.try_as<UIElement>();
+            if (!element) return;
+            auto props = args.GetCurrentPoint(element).Properties();
+            if (props.IsLeftButtonPressed()) {
+                g_slotPointerOver = true;
+                g_slotPointerPressed = true;
+                ApplySlotButtonVisualState();
+            }
+            // Do not mark right-button as Handled here — that suppresses RightTapped.
+            if (props.IsRightButtonPressed()) {
+                g_slotPointerOver = true;
+                g_slotRightPressed = true;
+                ApplySlotButtonVisualState();
+            }
+        });
+    tokens.pointerReleased = button.PointerReleased(
+        [](auto&, Input::PointerRoutedEventArgs const& args) {
+            if (g_unloading.load()) return;
+            g_slotPointerPressed = false;
+            ApplySlotButtonVisualState();
+            // Fallback if RightTapped is eaten by the tray host.
+            if (g_slotRightPressed.exchange(false)) {
+                DispatchCommand(kCmdShowMenu);
+                args.Handled(true);
+            }
+        });
+    g_slotEventTokens = tokens;
 }
 
 void RemovePrayerTraySlotFromGrid(Controls::Grid trayGrid) {
@@ -3422,13 +3830,28 @@ void RemovePrayerTraySlotFromGrid(Controls::Grid trayGrid) {
         }
         trayGrid.ColumnDefinitions().RemoveAt(slotColumn);
     }
-    g_slotRoot = nullptr;
-    g_slotButton = nullptr;
-    g_topTextBlock = nullptr;
-    g_bottomTextBlock = nullptr;
-    g_slotParentGrid = nullptr;
-    g_slotInjected = false;
-    g_hasAppliedContent = false;
+    ResetSlotState();
+}
+
+// Removes the injected slot from wherever it sits. Runs on the taskbar thread.
+void RemovePrayerTraySlot() {
+    try {
+        if (auto grid = g_slotParentGrid) {
+            RemovePrayerTraySlotFromGrid(grid);
+        } else if (auto panel = g_slotParentPanel) {
+            if (auto root = g_slotRoot) {
+                uint32_t index = 0;
+                if (panel.Children().IndexOf(root, index)) {
+                    panel.Children().RemoveAt(index);
+                }
+            }
+        } else if (auto root = g_slotRoot) {
+            root.Visibility(Visibility::Collapsed);
+            root.IsHitTestVisible(false);
+        }
+    } catch (...) {
+    }
+    ResetSlotState();
 }
 
 int ResolveTraySlotColumn(Controls::Grid trayGrid) {
@@ -3510,6 +3933,7 @@ bool EnsurePrayerTraySlotInTrayGrid(Controls::Grid trayGrid) {
     g_topTextBlock = topText;
     g_bottomTextBlock = bottomText;
     g_slotParentGrid = trayGrid;
+    g_slotParentPanel = nullptr;
     g_slotInjected = true;
     g_hasAppliedContent = false;
     g_injectRetryMs = 100;
@@ -3537,7 +3961,16 @@ bool EnsurePrayerTraySlot(FrameworkElement mainStack) {
         </StackPanel></Button>)";
     auto slotButton = Markup::XamlReader::Load(xaml).try_as<Controls::Button>();
     if (!slotButton) return false;
+    // Drop a slot left behind earlier so the tray never shows two.
+    for (uint32_t i = stackPanel.Children().Size(); i > 0; --i) {
+        auto child = stackPanel.Children().GetAt(i - 1).try_as<FrameworkElement>();
+        if (child && child.Name() == L"PrayerTraySlotRoot") {
+            stackPanel.Children().RemoveAt(i - 1);
+        }
+    }
     stackPanel.Children().Append(slotButton);
+    g_slotParentGrid = nullptr;
+    g_slotParentPanel = stackPanel;
     g_slotRoot = slotButton;
     g_topTextBlock = FindTextBlockByName(slotButton, L"PrayerTrayTop");
     g_bottomTextBlock = FindTextBlockByName(slotButton, L"PrayerTrayBottom");
@@ -3550,6 +3983,7 @@ bool EnsurePrayerTraySlot(FrameworkElement mainStack) {
 
 void TrackObservedElement(FrameworkElement element) {
     if (!element) return;
+    std::lock_guard lock(g_observedElementsMutex);
     for (auto it = g_observedElements.begin(); it != g_observedElements.end();) {
         if (!it->get()) it = g_observedElements.erase(it);
         else if (winrt::get_abi(it->get()) == winrt::get_abi(element)) return;
@@ -3619,6 +4053,9 @@ bool RunFromWindowThread(HWND hWnd, WindowThreadAction action,
                 static const UINT runMessage = RegisterWindowMessageW(
                     L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
                 if (cwp->message == runMessage) {
+                    // Counted so unload waits for an action that is still
+                    // running here after the sender timed out.
+                    ++g_windowThreadActionsInFlight;
                     std::unique_ptr<PayloadRef> holder(
                         reinterpret_cast<PayloadRef*>(cwp->lParam));
                     PayloadRef payload = *holder;
@@ -3627,6 +4064,7 @@ bool RunFromWindowThread(HWND hWnd, WindowThreadAction action,
                     } catch (...) {
                     }
                     payload->ran.store(true, std::memory_order_release);
+                    --g_windowThreadActionsInFlight;
                 }
             }
             return CallNextHookEx(nullptr, code, wParam, lParam);
@@ -3637,10 +4075,14 @@ bool RunFromWindowThread(HWND hWnd, WindowThreadAction action,
     PayloadRef payload = std::make_shared<Payload>(std::move(action));
     auto* holder = new PayloadRef(payload);
     DWORD_PTR ignored = 0;
+    // SMTO_NORMAL, not SMTO_BLOCK: this thread must keep answering messages
+    // sent to it while it waits. The Win10 overlay is a child of the taskbar
+    // owned by this thread, and the flyout's low-level mouse hook runs here;
+    // blocking them would freeze the taskbar or lag the mouse until timeout.
     const bool sent =
         SendMessageTimeoutW(hWnd, message, 0,
                             reinterpret_cast<LPARAM>(holder),
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs,
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, timeoutMs,
                             &ignored) != 0;
     const bool ran = payload->ran.load(std::memory_order_acquire);
     if (!sent) {
@@ -3775,13 +4217,25 @@ void ApplyWin11FromThread(const SlotApplyParam& param) {
             }
         } catch (...) {
         }
-        for (auto it = g_observedElements.begin(); it != g_observedElements.end();) {
-            if (injected) break;
-            auto element = it->get();
-            if (!element) {
-                it = g_observedElements.erase(it);
-                continue;
+        // Work on a snapshot: ApplyWin11Style can build XAML, which can run
+        // the IconView constructor hook (and its lock) on this same thread.
+        std::vector<FrameworkElement> observed;
+        size_t observedCount = 0;
+        {
+            std::lock_guard lock(g_observedElementsMutex);
+            for (auto it = g_observedElements.begin();
+                 it != g_observedElements.end();) {
+                if (auto element = it->get()) {
+                    observed.push_back(std::move(element));
+                    ++it;
+                } else {
+                    it = g_observedElements.erase(it);
+                }
             }
+            observedCount = g_observedElements.size();
+        }
+        for (const auto& element : observed) {
+            if (injected) break;
             try {
                 if (auto xr = element.XamlRoot()) {
                     injected = ApplyWin11Style(xr, content);
@@ -3789,7 +4243,6 @@ void ApplyWin11FromThread(const SlotApplyParam& param) {
                 }
             } catch (...) {
             }
-            ++it;
         }
         try {
             if (IsSlotRootAlive()) {
@@ -3810,7 +4263,7 @@ void ApplyWin11FromThread(const SlotApplyParam& param) {
                 g_nextInjectionFailureLogMs.compare_exchange_strong(
                     next, now + 30000)) {
                 Wh_Log(L"Win11 tray slot not ready (attempt %d, observed %zu)",
-                       g_applySlotAttempts.load(), g_observedElements.size());
+                       g_applySlotAttempts.load(), observedCount);
             }
         }
     } catch (...) {
@@ -3824,9 +4277,33 @@ void TryApplyWin11Slot() {
     HWND taskbar = FindCurrentProcessTaskbarWnd();
     if (!taskbar) return;
     DisplayContent content = FormatTaskbarDisplay();
+
+    // Skip the cross-thread call when the slot is in place and the text has
+    // not changed; still re-check every few seconds, and at once after a
+    // possible tray rebuild. Fewer calls into the taskbar thread means less
+    // chance of stalling it.
+    static DisplayContent lastSent;
+    static bool hasLastSent = false;
+    static ULONGLONG lastSentTick = 0;
+    const ULONGLONG nowTick = GetTickCount64();
+    const bool sameContent = hasLastSent && lastSent.visible == content.visible &&
+                             lastSent.top == content.top &&
+                             lastSent.bottom == content.bottom &&
+                             lastSent.color == content.color;
+    if (sameContent && g_slotInjected.load() && !g_forceSlotApply.load() &&
+        nowTick - lastSentTick < 5000) {
+        return;
+    }
+    g_forceSlotApply = false;
+
     SlotApplyParam param{taskbar, content};
-    if (!RunFromWindowThread(taskbar,
-                             [param]() { ApplyWin11FromThread(param); })) {
+    if (RunFromWindowThread(taskbar,
+                            [param]() { ApplyWin11FromThread(param); })) {
+        lastSent = content;
+        hasLastSent = true;
+        lastSentTick = nowTick;
+    } else {
+        g_forceSlotApply = true;
         const int current = g_injectRetryMs.load();
         g_injectRetryMs = (std::min)(1500, (std::max)(100, current * 2));
     }
@@ -3866,6 +4343,8 @@ void* WINAPI IconView_IconView_Hook(void* pThis) {
         if (auto element = TryGetFrameworkElementFromImplementation(pThis)) {
             TrackObservedElement(element);
         }
+        // New tray icons can mean a rebuilt tray: re-check the slot.
+        g_forceSlotApply = true;
         if (g_messageHwnd) {
             PostMessageW(g_messageHwnd, WM_PT_UI_TICK, 0, 0);
         }
@@ -3980,23 +4459,28 @@ VOID CALLBACK FullscreenTimerProc(HWND, UINT, UINT_PTR, DWORD) {
     }
 }
 
+// Runs on the taskbar thread at unload.
 void ClearWin11Slot() {
-    try {
-        if (g_slotParentGrid) {
-            RemovePrayerTraySlotFromGrid(g_slotParentGrid);
-        } else if (g_slotRoot) {
-            g_slotRoot.Visibility(Visibility::Collapsed);
-        }
-    } catch (...) {
-    }
+    RemovePrayerTraySlot();
+    std::lock_guard lock(g_observedElementsMutex);
     g_observedElements.clear();
-    g_slotRoot = nullptr;
-    g_slotButton = nullptr;
-    g_topTextBlock = nullptr;
-    g_bottomTextBlock = nullptr;
-    g_slotParentGrid = nullptr;
+}
+
+// Last resort when the taskbar thread never ran ClearWin11Slot: drop this
+// module's references without calling Release. XAML objects must be released
+// on their own thread; releasing them from here at unload can crash Explorer.
+void AbandonWin11SlotReferences() {
+    auto leak = [](auto& object) {
+        if (object) winrt::detach_abi(object);
+    };
+    leak(g_slotRoot);
+    leak(g_slotButton);
+    leak(g_topTextBlock);
+    leak(g_bottomTextBlock);
+    leak(g_slotParentGrid);
+    leak(g_slotParentPanel);
+    g_slotEventTokens = {};
     g_slotInjected = false;
-    g_hasAppliedContent = false;
 }
 
 void ShutdownOwnedUiResources() {
@@ -4008,13 +4492,25 @@ void ShutdownOwnedUiResources() {
         DestroyMenu(g_contextMenu);
         g_contextMenu = nullptr;
     }
-    if (HWND taskbar = FindCurrentProcessTaskbarWnd()) {
-        if (!RunFromWindowThread(taskbar, ClearWin11Slot, 10000)) {
-            Wh_Log(L"Timed out while removing the Win11 taskbar slot");
+    bool cleared = !g_slotRoot && !g_slotButton && !g_slotParentGrid &&
+                   !g_slotParentPanel;
+    // A busy taskbar thread gets several chances: a slot left in the tray
+    // after unload would crash Explorer on the next click.
+    for (int attempt = 0; !cleared && attempt < 3; ++attempt) {
+        HWND taskbar = FindCurrentProcessTaskbarWnd();
+        if (!taskbar) break;
+        cleared = RunFromWindowThread(taskbar, ClearWin11Slot, 10000);
+        if (!cleared) {
+            Wh_Log(L"Timed out removing the Win11 taskbar slot (attempt %d)",
+                   attempt + 1);
         }
-    } else {
-        ClearWin11Slot();
     }
+    if (!cleared) {
+        AbandonWin11SlotReferences();
+    }
+    std::lock_guard lock(g_observedElementsMutex);
+    // Weak references are safe to release from any thread.
+    g_observedElements.clear();
 }
 
 LRESULT CALLBACK MessageWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -4030,6 +4526,7 @@ LRESULT CALLBACK MessageWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (wParam == 5 || wParam == 6 || wParam == 7) {
                 // One-shot startup inject retries.
                 KillTimer(hWnd, wParam);
+                g_forceSlotApply = true;
                 ApplyEngineToBackends();
             }
             return 0;
@@ -4057,25 +4554,14 @@ LRESULT CALLBACK MessageWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (oldBackend != newBackend) {
                 if (newBackend == TaskbarBackend::Win10Overlay) {
                     if (HWND taskbar = FindCurrentProcessTaskbarWnd()) {
-                        RunFromWindowThread(
-                            taskbar,
-                            []() {
-                                try {
-                                    if (g_slotParentGrid) {
-                                        RemovePrayerTraySlotFromGrid(
-                                            g_slotParentGrid);
-                                    } else if (g_slotRoot) {
-                                        g_slotRoot.Visibility(
-                                            Visibility::Collapsed);
-                                    }
-                                } catch (...) {
-                                }
-                            });
+                        RunFromWindowThread(taskbar,
+                                            []() { RemovePrayerTraySlot(); });
                     }
                 } else {
                     DestroyWin10Overlay();
                 }
             }
+            g_forceSlotApply = true;
             ApplyEngineToBackends();
             return 0;
         }
@@ -4241,7 +4727,7 @@ bool IsShellExplorerProcess() {
 }  // namespace
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"PrayerTray 3.1.4 initializing");
+    Wh_Log(L"PrayerTray %s initializing", WH_MOD_VERSION);
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                       reinterpret_cast<LPCWSTR>(&UiThreadProc),
@@ -4336,6 +4822,16 @@ void Wh_ModBeforeUninit() {
     StopRefreshWorker();
     StopUiThread();
     mciSendStringW(L"close prayertray_notify", nullptr, 0, nullptr);
+    // A taskbar-thread action whose sender timed out may still be running
+    // this module's code. Wait for it (bounded) before Windhawk unloads us.
+    const ULONGLONG waitStart = GetTickCount64();
+    while (g_windowThreadActionsInFlight.load() > 0 &&
+           GetTickCount64() - waitStart < 15000) {
+        Sleep(20);
+    }
+    if (g_windowThreadActionsInFlight.load() > 0) {
+        Wh_Log(L"A taskbar action is still running at unload");
+    }
 }
 
 void Wh_ModUninit() {
@@ -4345,15 +4841,24 @@ void Wh_ModUninit() {
 void Wh_ModSettingsChanged() {
     Wh_Log(L"Settings changed");
     const auto oldBackend = g_backend.load();
+    const auto oldSettings = GetSettingsSnapshot();
     LoadSettings();
     SelectBackend();
     const auto newSettings = GetSettingsSnapshot();
+    // Look the location up again only when a location setting changed. Other
+    // settings (language, format...) reuse the saved location and cache.
+    const bool locationChanged =
+        oldSettings.useManualLocation != newSettings.useManualLocation ||
+        oldSettings.manualCity != newSettings.manualCity ||
+        oldSettings.manualCountry != newSettings.manualCountry ||
+        oldSettings.manualLatitude != newSettings.manualLatitude ||
+        oldSettings.manualLongitude != newSettings.manualLongitude;
     // Windhawk invokes this callback after Save settings. Preview on every
     // save while the option is enabled, not only on a false -> true change.
     if (newSettings.playPrayerNotification) {
         g_soundPreviewRequested = true;
     }
-    RequestRefresh(true);
+    RequestRefresh(locationChanged);
     if (g_messageHwnd) {
         PostMessageW(g_messageHwnd, WM_PT_SETTINGS_CHANGED,
                      static_cast<WPARAM>(oldBackend), 0);

@@ -32,14 +32,15 @@ Left-click opens today's times.
 - Next prayer on the taskbar (Windows 10 and 11)
 - Countdown, prayer time, or auto text
 - 12-hour and 24-hour clocks
-- Windows Location when allowed, IP geolocation otherwise, or manual city/coordinates
+- IP geolocation, or manual city/coordinates
+- Times shown in your PC's timezone, even when the prayer location is in another one
 - Arabic, English, French, Indonesian, Turkish, Urdu
 - Optional soft Allahu Akbar clip 1 minute before prayer time
 - Hides during true fullscreen
 
 ## Notes
 
-Prayer times come from islamic.app (Aladhan if needed) and are cached under `%APPDATA%\PrayerTray`.
+Prayer times come from islamic.app (Aladhan if needed) and are cached under `%APPDATA%\PrayerTray`. Cache files older than yesterday are deleted automatically.
 
 ## Support
 
