@@ -113,6 +113,7 @@ https://www.patreon.com/n0tmar
 #include <future>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <initializer_list>
 #include <list>
 #include <memory>
@@ -2497,7 +2498,7 @@ std::optional<std::string> Sha256Hex(std::string_view data) {
     BCRYPT_HASH_HANDLE hash = nullptr;
     bool ok = BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
     if (ok) {
-        ok = data.size() <= MAXULONG &&
+        ok = data.size() <= (std::numeric_limits<ULONG>::max)() &&
              BCRYPT_SUCCESS(BCryptHashData(
                  hash,
                  reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
